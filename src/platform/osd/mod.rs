@@ -20,13 +20,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
-    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWLP_USERDATA,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DWMCOLORIZATIONCOLORCHANGED,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -147,7 +147,7 @@ impl OsdState {
             OsdContent::Volume(_) => self.metrics.width_volume,
             OsdContent::NoSound => self.metrics.width_no_sound,
         };
-        let preview_rect = find_visible_taskbar_preview(req.monitor_rect);
+        let preview_rect = find_visible_taskbar_preview(req.button_rect, req.monitor_rect);
         let placement = compute_osd_placement(
             req.button_rect,
             preview_rect,
@@ -164,7 +164,7 @@ impl OsdState {
         if !self.visible {
             return None;
         }
-        let preview_rect = find_visible_taskbar_preview(self.last_monitor_rect);
+        let preview_rect = find_visible_taskbar_preview(self.last_button_rect, self.last_monitor_rect);
         let placement = compute_osd_placement(
             self.last_button_rect,
             preview_rect,
@@ -388,40 +388,111 @@ impl Drop for OsdWindow {
     }
 }
 
-/// Ищет видимое окно предпросмотра панели задач (`TaskListThumbnailWnd`) на указанном мониторе.
-pub fn find_visible_taskbar_preview(monitor: MonitorRect) -> Option<UiaRect> {
-    let mut after: Option<HWND> = None;
-    for _ in 0..16 {
-        let Ok(hwnd) = (unsafe { FindWindowExW(None, after, w!("TaskListThumbnailWnd"), None) })
-        else {
-            break;
-        };
-        if hwnd.is_invalid() {
-            break;
-        }
-        after = Some(hwnd);
+/// Ищет видимое окно предпросмотра панели задач (`Microsoft.UI.Content.PopupWindowSiteBridge`,
+/// `Xaml_WindowedPopupClass`, `TaskListThumbnailWnd`), принадлежащее `Shell_TrayWnd` (`explorer.exe`),
+/// рядом с `button_rect` на указанном мониторе.
+pub fn find_visible_taskbar_preview(button_rect: UiaRect, monitor: MonitorRect) -> Option<UiaRect> {
+    const PREVIEW_CLASSES: [PCWSTR; 3] = [
+        w!("Microsoft.UI.Content.PopupWindowSiteBridge"),
+        w!("Xaml_WindowedPopupClass"),
+        w!("TaskListThumbnailWnd"),
+    ];
 
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || is_dwm_cloaked(hwnd) {
-            continue;
-        }
+    let explorer_pid = taskbar_explorer_pid();
+    let mut best: Option<(i32, UiaRect)> = None;
 
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-            continue;
-        }
-        if rect.right <= rect.left || rect.bottom <= rect.top {
-            continue;
-        }
+    for class_name in PREVIEW_CLASSES {
+        let mut after: Option<HWND> = None;
+        for _ in 0..32 {
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, after, class_name, None) }) else {
+                break;
+            };
+            if hwnd.is_invalid() {
+                break;
+            }
+            after = Some(hwnd);
 
-        let intersects_monitor = rect.right > monitor.left
-            && rect.left < monitor.right
-            && rect.bottom > monitor.top
-            && rect.top < monitor.bottom;
-        if intersects_monitor {
-            return Some(UiaRect::new(rect.left, rect.top, rect.right, rect.bottom));
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() || is_dwm_cloaked(hwnd) {
+                continue;
+            }
+
+            if explorer_pid != 0 {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                }
+                if pid != explorer_pid {
+                    continue;
+                }
+            }
+
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+                continue;
+            }
+
+            let candidate = UiaRect::new(rect.left, rect.top, rect.right, rect.bottom);
+            if let Some(dist) = preview_candidate_distance(candidate, button_rect, monitor)
+                && best.is_none_or(|(best_dist, _)| dist < best_dist)
+            {
+                best = Some((dist, candidate));
+            }
         }
     }
-    None
+
+    best.map(|(_, rect)| rect)
+}
+
+fn taskbar_explorer_pid() -> u32 {
+    let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
+        return 0;
+    };
+    if tray.is_invalid() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(tray, Some(&mut pid));
+    }
+    pid
+}
+
+fn preview_candidate_distance(
+    rect: UiaRect,
+    button_rect: UiaRect,
+    monitor: MonitorRect,
+) -> Option<i32> {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 20 || h <= 20 {
+        return None;
+    }
+    // Отсеиваем свёрнутые/унесённые за экран окна (-32000)
+    if rect.left <= -30_000 || rect.top <= -30_000 {
+        return None;
+    }
+
+    let monitor_h = (monitor.bottom - monitor.top).max(1);
+    if h > (monitor_h * 70) / 100 {
+        return None;
+    }
+
+    let intersects_monitor = rect.right > monitor.left
+        && rect.left < monitor.right
+        && rect.bottom > monitor.top
+        && rect.top < monitor.bottom;
+    if !intersects_monitor {
+        return None;
+    }
+
+    // Примыкает к кнопке по горизонтали (расширенная зона ±150px)
+    let near_button_x =
+        rect.right >= button_rect.left - 150 && rect.left <= button_rect.right + 150;
+    if !near_button_x {
+        return None;
+    }
+
+    Some((rect.center_x() - button_rect.center_x()).abs())
 }
 
 fn is_dwm_cloaked(hwnd: HWND) -> bool {
@@ -557,5 +628,42 @@ unsafe extern "system" fn osd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_candidate_filtering_rejects_tiny_offscreen_tall_and_distant_popups() {
+        let mon = MonitorRect::new(0, 0, 1920, 1080);
+        let btn = UiaRect::new(500, 1032, 548, 1080);
+
+        // Валидная превьюшка прямо над кнопкой
+        let valid = UiaRect::new(420, 860, 628, 1024);
+        assert_eq!(preview_candidate_distance(valid, btn, mon), Some(0));
+
+        // Слишком мелкий попап (<= 20)
+        assert!(preview_candidate_distance(UiaRect::new(500, 1000, 520, 1020), btn, mon).is_none());
+
+        // Унесённый за экран (-32000)
+        assert!(
+            preview_candidate_distance(UiaRect::new(-32000, -32000, -31800, -31850), btn, mon)
+                .is_none()
+        );
+
+        // Слишком высокий (> 70% высоты монитора, например Пуск)
+        assert!(preview_candidate_distance(UiaRect::new(350, 200, 850, 1020), btn, mon).is_none());
+
+        // Далеко от кнопки по X (например, попап трея)
+        assert!(
+            preview_candidate_distance(UiaRect::new(1500, 800, 1900, 1024), btn, mon).is_none()
+        );
+
+        // На другом мониторе
+        assert!(
+            preview_candidate_distance(UiaRect::new(-600, 860, -400, 1024), btn, mon).is_none()
+        );
     }
 }
